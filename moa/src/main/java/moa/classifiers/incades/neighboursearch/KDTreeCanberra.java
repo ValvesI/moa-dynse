@@ -11,6 +11,8 @@ import com.github.javacliparser.FloatOption;
 import com.yahoo.labs.samoa.instances.Instance;
 import com.yahoo.labs.samoa.instances.Instances;
 
+import moa.classifiers.lazy.neighboursearch.CanberraDistance;
+import moa.classifiers.lazy.neighboursearch.DistanceFunction;
 import moa.classifiers.lazy.neighboursearch.NearestNeighbourSearch;
 
 /**
@@ -47,9 +49,26 @@ public final class KDTreeCanberra extends NearestNeighbourSearch {
     private int sizeAtLastRebuild;
     private double[] lastDistances;
 
+    public KDTreeCanberra() {
+        this.m_DistanceFunction = new CanberraDistance();
+    }
+
+    @Override
+    public void setDistanceFunction(DistanceFunction distanceFunction) {
+        if (!(distanceFunction instanceof CanberraDistance)) {
+            throw new IllegalArgumentException(
+                    "KDTreeCanberra requires a CanberraDistance function.");
+        }
+        this.m_DistanceFunction = distanceFunction;
+        if (this.m_Instances != null) {
+            this.m_DistanceFunction.setInstances(this.m_Instances);
+        }
+    }
+
     /** Associates this tree with a DSEL window without inserting its contents. */
     public void attachTo(Instances instances) {
         this.m_Instances = instances;
+        this.m_DistanceFunction.setInstances(instances);
         this.classIndex = instances.classIndex();
         this.dimensions = instances.numAttributes();
     }
@@ -60,7 +79,7 @@ public final class KDTreeCanberra extends NearestNeighbourSearch {
      * {@link #removeInstance(Instance)} instead.
      */
     @Override
-    public void setInstances(Instances instances) throws Exception {
+    public void setInstances(Instances instances) {
         attachTo(instances);
         clear();
         this.rebuildCount = 0;
@@ -128,7 +147,7 @@ public final class KDTreeCanberra extends NearestNeighbourSearch {
     }
 
     @Override
-    public Instance nearestNeighbour(Instance target) throws Exception {
+    public Instance nearestNeighbour(Instance target) {
         Instances neighbours = kNearestNeighbours(target, 1);
         if (neighbours.numInstances() == 0) {
             throw new IllegalStateException("The KD-tree has no active instances.");
@@ -137,7 +156,7 @@ public final class KDTreeCanberra extends NearestNeighbourSearch {
     }
 
     @Override
-    public Instances kNearestNeighbours(Instance target, int k) throws Exception {
+    public Instances kNearestNeighbours(Instance target, int k) {
         if (k < 1) {
             throw new IllegalArgumentException("k must be greater than zero.");
         }
@@ -163,7 +182,7 @@ public final class KDTreeCanberra extends NearestNeighbourSearch {
     }
 
     @Override
-    public double[] getDistances() throws Exception {
+    public double[] getDistances() {
         if (this.lastDistances == null) {
             throw new IllegalStateException("Search for neighbours before requesting their distances.");
         }
@@ -213,7 +232,8 @@ public final class KDTreeCanberra extends NearestNeighbourSearch {
         }
 
         if (node.active) {
-            offer(neighbours, new Neighbour(node.instance, canberraDistance(target, node.instance)), k);
+            offer(neighbours, new Neighbour(node.instance,
+                    this.m_DistanceFunction.distance(target, node.instance)), k);
         }
 
         int splitDimension = node.splitDimension;
@@ -255,22 +275,8 @@ public final class KDTreeCanberra extends NearestNeighbourSearch {
     /** Equation 3 from IncA-DES: the Canberra term at the split dimension. */
     private double segDistance(Instance target, Node node) {
         int splitDimension = node.splitDimension;
-        return canberraTerm(value(target, splitDimension), value(node.instance, splitDimension));
-    }
-
-    private double canberraDistance(Instance first, Instance second) {
-        double distance = 0.0;
-        for (int attribute = 0; attribute < this.dimensions; attribute++) {
-            if (attribute != this.classIndex) {
-                distance += canberraTerm(value(first, attribute), value(second, attribute));
-            }
-        }
-        return distance;
-    }
-
-    private double canberraTerm(double first, double second) {
-        double denominator = Math.abs(first) + Math.abs(second);
-        return denominator == 0.0 ? 0.0 : Math.abs(first - second) / denominator;
+        return CanberraDistance.componentDistance(
+                value(target, splitDimension), value(node.instance, splitDimension));
     }
 
     private void ensureCompatible(Instance instance) {
