@@ -1,9 +1,11 @@
 package moa.classifiers.incades;
 
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.Random;
+import java.util.Map;
 
+import com.github.javacliparser.FloatOption;
 import com.github.javacliparser.IntOption;
 import com.yahoo.labs.samoa.instances.Instance;
 import com.yahoo.labs.samoa.instances.Instances;
@@ -14,8 +16,12 @@ import moa.classifiers.Classifier;
 import moa.classifiers.MultiClassClassifier;
 import moa.classifiers.core.driftdetection.ChangeDetector;
 import moa.classifiers.core.driftdetection.RDDM;
-import moa.classifiers.lazy.neighboursearch.LinearNNSearch;
-import moa.classifiers.lazy.neighboursearch.NearestNeighbourSearch;
+import moa.classifiers.dynse.Dynse;
+import moa.classifiers.dynse.classification.ClassificationEngine;
+import moa.classifiers.dynse.classification.KnoraEliminate;
+import moa.classifiers.dynse.pruning.AgePruningEngine;
+import moa.classifiers.dynse.pruning.PruningEngine;
+import moa.classifiers.incades.neighboursearch.KDTreeCanberra;
 import moa.core.Measurement;
 import moa.options.ClassOption;
 
@@ -39,26 +45,29 @@ public class IncADES extends AbstractClassifier implements MultiClassClassifier,
             "Number of nearest neighbours used to estimate classifier competence.", 5, 1, Integer.MAX_VALUE);
     public IntOption mOption = new IntOption("m", 'm',
             "Maximum number of instances retained in the dynamic-selection evaluation dataset.",
-            250, 1, Integer.MAX_VALUE);
+            1000000, 1, Integer.MAX_VALUE);
     public IntOption dOption = new IntOption("d", 'd', "Maximum number of classifiers in the pool.",
-            25, 1, Integer.MAX_VALUE);
+            75, 1, Integer.MAX_VALUE);
     public IntOption trainSizeOption = new IntOption("trainSize", 'n',
-            "Number of instances used to train each new classifier.", 100, 1, Integer.MAX_VALUE);
+            "Maximum number of instances used to train each classifier.", 200, 1, Integer.MAX_VALUE);
+    public FloatOption overlapThresholdOption = new FloatOption("overlapThreshold", 'o',
+            "Minimum majority-class proportion in the neighbourhood required to bypass dynamic selection.",
+            0.8, 0.0, 1.0);
 
-    private final Random random = new Random();
     private final List<Integer> detectionPoints = new ArrayList<>();
     private final List<Classifier> pool = new ArrayList<>();
 
     private Instances accuracyEstimationWindow;
-    private NearestNeighbourSearch nnSearch;
+    private Map<Instance, Dynse.MappedCompetence> competenceMap;
+    private KDTreeCanberra nnSearch;
     private ChangeDetector changeDetector;
     private ClassificationEngine classificationEngine;
     private PruningEngine pruningEngine;
+    private Classifier incompleteClassifier;
     private int trainingCount;
     private int instancesSeen;
     private int changesDetected;
     private int warningLevel;
-    private int numRebuilds;
     private boolean warning;
     private boolean changeDetected;
 
@@ -73,14 +82,15 @@ public class IncADES extends AbstractClassifier implements MultiClassClassifier,
         this.pruningEngine = (PruningEngine) getPreparedClassOption(this.pruningEngineOption);
         this.changeDetector = new RDDM();
         this.accuracyEstimationWindow = null;
+        this.competenceMap = new IdentityHashMap<>();
         this.nnSearch = null;
+        this.incompleteClassifier = null;
         this.pool.clear();
         this.detectionPoints.clear();
         this.trainingCount = 0;
         this.instancesSeen = 0;
         this.changesDetected = 0;
         this.warningLevel = 0;
-        this.numRebuilds = 0;
         this.warning = false;
         this.changeDetected = false;
     }
@@ -116,7 +126,7 @@ public class IncADES extends AbstractClassifier implements MultiClassClassifier,
     @Override
     public double[] getVotesForInstance(Instance instance) {
         if (this.pool.isEmpty()) {
-            return randomVote(instance);
+            return new double[instance.numClasses()];
         }
         if (this.accuracyEstimationWindow == null || this.accuracyEstimationWindow.numInstances() == 0) {
             return this.pool.get(this.pool.size() - 1).getVotesForInstance(instance);
@@ -125,7 +135,13 @@ public class IncADES extends AbstractClassifier implements MultiClassClassifier,
             ensureNeighbourSearch();
             int neighbours = Math.min(this.kOption.getValue(), this.accuracyEstimationWindow.numInstances());
             Instances neighbourhood = this.nnSearch.kNearestNeighbours(instance, neighbours);
-            return this.classificationEngine.classify(this.pool.toArray(new Classifier[0]), neighbourhood, instance);
+            double[] neighbourhoodClassVotes = getNeighbourhoodClassVotes(neighbourhood, instance.numClasses());
+            if (majorityClassProportion(neighbourhoodClassVotes, neighbourhood.numInstances())
+                    >= this.overlapThresholdOption.getValue()) {
+                return neighbourhoodClassVotes;
+            }
+            return this.classificationEngine.classify(instance, this.nnSearch, this.competenceMap,
+                    this.pool, this.kOption.getValue(), getIncompleteClassifier());
         } catch (Exception exception) {
             throw new IllegalStateException("Unable to classify instance with IncADES.", exception);
         }
@@ -134,6 +150,9 @@ public class IncADES extends AbstractClassifier implements MultiClassClassifier,
     private void initialiseWindow(Instance instance) {
         if (this.accuracyEstimationWindow == null) {
             this.accuracyEstimationWindow = new Instances(instance.dataset(), this.mOption.getValue());
+            this.accuracyEstimationWindow.setClassIndex(instance.classIndex());
+            this.nnSearch = new KDTreeCanberra();
+            this.nnSearch.attachTo(this.accuracyEstimationWindow);
         }
     }
 
@@ -145,29 +164,44 @@ public class IncADES extends AbstractClassifier implements MultiClassClassifier,
 
     private void addToWindow(Instance instance) {
         this.accuracyEstimationWindow.add(instance);
+        Instance storedInstance = this.accuracyEstimationWindow.instance(
+                this.accuracyEstimationWindow.numInstances() - 1);
+        updateCompetenceMapForInstance(storedInstance);
+        this.nnSearch.addInstance(storedInstance);
         if (this.accuracyEstimationWindow.numInstances() > this.mOption.getValue()) {
+            Instance removedInstance = this.accuracyEstimationWindow.instance(0);
             this.accuracyEstimationWindow.delete(0);
+            this.nnSearch.removeInstance(removedInstance);
+            this.competenceMap.remove(removedInstance);
         }
-        rebuildNeighbourSearch();
     }
 
     private void updateIncADES(Instance instance) {
-        if (this.trainingCount >= this.trainSizeOption.getValue()) {
+        if (this.incompleteClassifier == null
+                || this.trainingCount >= this.trainSizeOption.getValue()) {
             addNewIncrementalClassifier(instance);
         } else {
-            this.pool.get(this.pool.size() - 1).trainOnInstance(instance);
+            this.incompleteClassifier.trainOnInstance(instance);
         }
     }
 
     private void addNewIncrementalClassifier(Instance instance) {
+        Classifier previousIncompleteClassifier = getIncompleteClassifier();
         Classifier classifier = ((Classifier) getPreparedClassOption(this.baseClassifierOption)).copy();
         classifier.resetLearning();
         classifier.trainOnInstance(instance);
-        this.pool.add(classifier);
-        this.pruningEngine.prune(this.pool, this.accuracyEstimationWindow);
-        while (this.pool.size() > this.dOption.getValue()) {
-            this.pool.remove(0);
+        List<Classifier> poolBeforePruning = new ArrayList<>(this.pool);
+        this.pruningEngine.prune(this.pool, this.accuracyEstimationWindow,
+                classifier, this.dOption.getValue());
+        removePrunedClassifiersFromCompetenceMap(poolBeforePruning);
+        boolean newClassifierAccepted = this.pool.contains(classifier);
+        if (newClassifierAccepted && previousIncompleteClassifier != null
+                && this.pool.contains(previousIncompleteClassifier)) {
+            mapClassifierCompetence(previousIncompleteClassifier);
         }
+        this.incompleteClassifier = newClassifierAccepted
+                ? classifier
+                : (this.pool.contains(previousIncompleteClassifier) ? previousIncompleteClassifier : null);
         this.trainingCount = 0;
     }
 
@@ -196,42 +230,78 @@ public class IncADES extends AbstractClassifier implements MultiClassClassifier,
             retainedInstances = 5;
         }
         while (this.accuracyEstimationWindow.numInstances() > retainedInstances) {
+            Instance removedInstance = this.accuracyEstimationWindow.instance(0);
             this.accuracyEstimationWindow.delete(0);
+            this.nnSearch.removeInstance(removedInstance);
+            this.competenceMap.remove(removedInstance);
         }
-        rebuildNeighbourSearch();
     }
 
     private void ensureNeighbourSearch() {
         if (this.nnSearch == null) {
-            rebuildNeighbourSearch();
+            throw new IllegalStateException("The neighbour search has not been initialised.");
         }
     }
 
-    private void rebuildNeighbourSearch() {
-        try {
-            this.nnSearch = new LinearNNSearch();
-            this.nnSearch.setInstances(this.accuracyEstimationWindow);
-            this.numRebuilds++;
-        } catch (Exception exception) {
-            throw new IllegalStateException("Unable to rebuild neighbour search.", exception);
+    private Classifier getIncompleteClassifier() {
+        return this.incompleteClassifier;
+    }
+
+    private void updateCompetenceMapForInstance(Instance instance) {
+        Dynse.MappedCompetence mappedCompetence = new Dynse.MappedCompetence(instance);
+        this.competenceMap.put(instance, mappedCompetence);
+        Classifier incompleteClassifier = getIncompleteClassifier();
+        for (Classifier classifier : this.pool) {
+            if (classifier != incompleteClassifier && classifier.correctlyClassifies(instance)) {
+                mappedCompetence.addClassifier(classifier);
+            }
         }
     }
 
-    private double[] randomVote(Instance instance) {
-        double[] votes = new double[instance.numClasses()];
-        votes[this.random.nextInt(votes.length)] = 1.0;
+    private void mapClassifierCompetence(Classifier classifier) {
+        for (Dynse.MappedCompetence mappedCompetence : this.competenceMap.values()) {
+            if (classifier.correctlyClassifies(mappedCompetence.getInstance())) {
+                mappedCompetence.addClassifier(classifier);
+            }
+        }
+    }
+
+    private void removePrunedClassifiersFromCompetenceMap(List<Classifier> previousPool) {
+        for (Classifier classifier : previousPool) {
+            if (!this.pool.contains(classifier)) {
+                for (Dynse.MappedCompetence mappedCompetence : this.competenceMap.values()) {
+                    mappedCompetence.removeClassifier(classifier);
+                }
+            }
+        }
+    }
+
+    private double[] getNeighbourhoodClassVotes(Instances neighbourhood, int numClasses) {
+        double[] votes = new double[numClasses];
+        for (int i = 0; i < neighbourhood.numInstances(); i++) {
+            int classIndex = (int) neighbourhood.instance(i).classValue();
+            votes[classIndex]++;
+        }
         return votes;
     }
 
+    private double majorityClassProportion(double[] classVotes, int neighbourhoodSize) {
+        double majorityCount = 0.0;
+        for (double classVote : classVotes) {
+            majorityCount = Math.max(majorityCount, classVote);
+        }
+        return majorityCount / neighbourhoodSize;
+    }
+
     public int getNumChangesDetected() { return this.changesDetected; }
-    public int getNumRebuilds() { return this.numRebuilds; }
+    public int getNumRebuilds() { return this.nnSearch == null ? 0 : this.nnSearch.getNumRebuilds(); }
 
     @Override
     protected Measurement[] getModelMeasurementsImpl() {
         return new Measurement[] {
                 new Measurement("pool size", this.pool.size()),
                 new Measurement("changes detected", this.changesDetected),
-                new Measurement("neighbour-search rebuilds", this.numRebuilds)
+                new Measurement("neighbour-search rebuilds", getNumRebuilds())
         };
     }
 

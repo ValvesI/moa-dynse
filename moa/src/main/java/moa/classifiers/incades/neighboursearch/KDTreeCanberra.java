@@ -167,9 +167,17 @@ public final class KDTreeCanberra extends NearestNeighbourSearch {
 
         PriorityQueue<Neighbour> neighbours = new PriorityQueue<>(
                 Comparator.comparingDouble((Neighbour neighbour) -> neighbour.distance).reversed());
-        search(this.root, target, k, neighbours);
+        List<Neighbour> kthNearestTies = new ArrayList<>();
+        search(this.root, target, k, neighbours, kthNearestTies);
 
-        Neighbour[] ordered = neighbours.toArray(new Neighbour[0]);
+        Neighbour[] ordered = new Neighbour[neighbours.size() + kthNearestTies.size()];
+        int neighbourIndex = 0;
+        for (Neighbour neighbour : neighbours) {
+            ordered[neighbourIndex++] = neighbour;
+        }
+        for (Neighbour neighbour : kthNearestTies) {
+            ordered[neighbourIndex++] = neighbour;
+        }
         java.util.Arrays.sort(ordered, Comparator.comparingDouble((Neighbour neighbour) -> neighbour.distance));
         this.lastDistances = new double[ordered.length];
 
@@ -226,14 +234,15 @@ public final class KDTreeCanberra extends NearestNeighbourSearch {
         insert(next, inserted);
     }
 
-    private void search(Node node, Instance target, int k, PriorityQueue<Neighbour> neighbours) {
+    private void search(Node node, Instance target, int k, PriorityQueue<Neighbour> neighbours,
+            List<Neighbour> kthNearestTies) {
         if (node == null) {
             return;
         }
 
         if (node.active) {
-            offer(neighbours, new Neighbour(node.instance,
-                    this.m_DistanceFunction.distance(target, node.instance)), k);
+            considerCandidate(neighbours, new Neighbour(node.instance,
+                    this.m_DistanceFunction.distance(target, node.instance)), k, kthNearestTies);
         }
 
         int splitDimension = node.splitDimension;
@@ -251,24 +260,37 @@ public final class KDTreeCanberra extends NearestNeighbourSearch {
             far = null;
         }
         if (shouldSearchSubtree(target, node, k, neighbours)) {
-            search(near, target, k, neighbours);
+            search(near, target, k, neighbours, kthNearestTies);
         }
         if (far != null && shouldSearchSubtree(target, node, k, neighbours)) {
-            search(far, target, k, neighbours);
+            search(far, target, k, neighbours, kthNearestTies);
         }
     }
 
     private boolean shouldSearchSubtree(Instance target, Node node, int k,
             PriorityQueue<Neighbour> neighbours) {
-        return neighbours.size() < k || segDistance(target, node) < neighbours.peek().distance;
+        return neighbours.size() < k || segDistance(target, node) <= neighbours.peek().distance;
     }
 
-    private void offer(PriorityQueue<Neighbour> neighbours, Neighbour candidate, int k) {
+    private void considerCandidate(PriorityQueue<Neighbour> neighbours, Neighbour candidate, int k,
+            List<Neighbour> kthNearestTies) {
         if (neighbours.size() < k) {
             neighbours.offer(candidate);
-        } else if (candidate.distance <= neighbours.peek().distance) {
-            neighbours.poll();
+            return;
+        }
+
+        double kthDistance = neighbours.peek().distance;
+        int comparison = Double.compare(candidate.distance, kthDistance);
+        if (comparison < 0) {
+            Neighbour displacedCandidate = neighbours.poll();
             neighbours.offer(candidate);
+            if (Double.compare(neighbours.peek().distance, kthDistance) < 0) {
+                kthNearestTies.clear();
+            } else {
+                kthNearestTies.add(displacedCandidate);
+            }
+        } else if (comparison == 0) {
+            kthNearestTies.add(candidate);
         }
     }
 
@@ -299,9 +321,11 @@ public final class KDTreeCanberra extends NearestNeighbourSearch {
 
     private int nextDimension(int currentDimension) {
         int candidate = currentDimension;
+
         do {
             candidate = (candidate + 1) % this.dimensions;
         } while (candidate == this.classIndex);
+
         return candidate;
     }
 
